@@ -109,12 +109,221 @@ export const encryptFile = async (
   };
 };
 
+const FLOE_VERSIONS = ['com.beeper.floe.v1', 'v3'];
+const FLOE_ENCODED_PARAMS = new Uint8Array([0, 0, 0, 0, 16, 0, 0, 0, 0, 32]);
+const FLOE_HEADER_LEN = 74;
+const FLOE_KEY_LEN = 32;
+const FLOE_IV_LEN = 32;
+const FLOE_ENC_SEG_LEN = 4096;
+const FLOE_SEG_OVERHEAD = 32;
+const FLOE_AEAD_IV_LEN = 12;
+const FLOE_MASK_ROTATION = 2 ** 20;
+const FLOE_AAD = new Uint8Array();
+const textEncoder = new TextEncoder();
+const FLOE_DEK_PURPOSE = textEncoder.encode('DEK:');
+const FLOE_HEADER_TAG_PURPOSE = textEncoder.encode('HEADER_TAG:');
+const FLOE_MESSAGE_KEY_PURPOSE = textEncoder.encode('MESSAGE_KEY:');
+
+const concatBytes = (...arrays: Uint8Array[]): Uint8Array<ArrayBuffer> => {
+  const result = new Uint8Array(arrays.reduce((len, array) => len + array.length, 0));
+  let offset = 0;
+  arrays.forEach((array) => {
+    result.set(array, offset);
+    offset += array.length;
+  });
+  return result;
+};
+
+const uint64Bytes = (value: number): Uint8Array<ArrayBuffer> => {
+  const result = new Uint8Array(8);
+  new DataView(result.buffer).setBigUint64(0, BigInt(value), false);
+  return result;
+};
+
+const bytesEqual = (a: Uint8Array, b: Uint8Array): boolean => {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    // eslint-disable-next-line no-bitwise
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+};
+
+const decodeBase64 = (value: string): Uint8Array<ArrayBuffer> => {
+  const paddedValue = value + '='.repeat((4 - (value.length % 4)) % 4);
+  const binaryString = window.atob(paddedValue);
+  const result = new Uint8Array(binaryString.length);
+  for (let i = 0; i < binaryString.length; i += 1) {
+    result[i] = binaryString.charCodeAt(i);
+  }
+  return result;
+};
+
+const hkdfExpandSha384 = async (
+  keyData: Uint8Array<ArrayBuffer>,
+  info: Uint8Array,
+  length: number
+): Promise<Uint8Array<ArrayBuffer>> => {
+  const key = await window.crypto.subtle.importKey(
+    'raw',
+    keyData,
+    { name: 'HMAC', hash: 'SHA-384' },
+    false,
+    ['sign']
+  );
+  const result = await window.crypto.subtle.sign(
+    'HMAC',
+    key,
+    concatBytes(info, new Uint8Array([1]))
+  );
+  return new Uint8Array(result).slice(0, length);
+};
+
+const floeKdf = (
+  key: Uint8Array<ArrayBuffer>,
+  iv: Uint8Array<ArrayBuffer>,
+  purpose: Uint8Array,
+  length: number
+): Promise<Uint8Array<ArrayBuffer>> =>
+  hkdfExpandSha384(key, concatBytes(FLOE_ENCODED_PARAMS, iv, purpose, FLOE_AAD), length);
+
+const floeSegmentKey = (
+  messageKey: Uint8Array<ArrayBuffer>,
+  iv: Uint8Array<ArrayBuffer>,
+  segmentNumber: number
+): Promise<Uint8Array<ArrayBuffer>> => {
+  const maskedSegmentNumber = segmentNumber - (segmentNumber % FLOE_MASK_ROTATION);
+  return floeKdf(
+    messageKey,
+    iv,
+    concatBytes(FLOE_DEK_PURPOSE, uint64Bytes(maskedSegmentNumber)),
+    32
+  );
+};
+
+const segmentAad = (segmentNumber: number, lastSegment: boolean): Uint8Array<ArrayBuffer> =>
+  concatBytes(uint64Bytes(segmentNumber), new Uint8Array([lastSegment ? 1 : 0]));
+
+const decryptFloeAttachment = async (
+  dataBuffer: ArrayBuffer,
+  encInfo: object
+): Promise<ArrayBuffer> => {
+  const info = encInfo as Record<string, unknown>;
+  if (typeof info.floe_key !== 'string' || typeof info.floe_header !== 'string') {
+    throw new Error('Invalid FLOE info. Missing floe_key or floe_header');
+  }
+
+  const key = decodeBase64(info.floe_key);
+  const header = decodeBase64(info.floe_header);
+  if (key.length !== FLOE_KEY_LEN) {
+    throw new Error('Invalid FLOE key');
+  }
+  if (header.length !== FLOE_HEADER_LEN) {
+    throw new Error('Invalid FLOE header');
+  }
+  if (!bytesEqual(header.subarray(0, FLOE_ENCODED_PARAMS.length), FLOE_ENCODED_PARAMS)) {
+    throw new Error('Unsupported FLOE parameters');
+  }
+
+  const iv = header.subarray(FLOE_ENCODED_PARAMS.length, FLOE_ENCODED_PARAMS.length + FLOE_IV_LEN);
+  const headerTag = header.subarray(FLOE_ENCODED_PARAMS.length + FLOE_IV_LEN);
+  const expectedHeaderTag = await floeKdf(key, iv, FLOE_HEADER_TAG_PURPOSE, 32);
+  if (!bytesEqual(headerTag, expectedHeaderTag)) {
+    throw new Error('Invalid FLOE header tag');
+  }
+  const messageKey = await floeKdf(key, iv, FLOE_MESSAGE_KEY_PURPOSE, 48);
+
+  const ciphertext = new Uint8Array(dataBuffer);
+  if (ciphertext.length === 0) {
+    throw new Error('Invalid FLOE ciphertext');
+  }
+
+  const plaintextParts: Uint8Array<ArrayBuffer>[] = [];
+  let plaintextLength = 0;
+  let segmentNumber = 0;
+  let cachedKeyGroup = 0;
+  let cachedAeadKey = await window.crypto.subtle.importKey(
+    'raw',
+    await floeSegmentKey(messageKey, iv, 0),
+    'AES-GCM',
+    false,
+    ['decrypt']
+  );
+  for (let offset = 0; offset < ciphertext.length; offset += FLOE_ENC_SEG_LEN) {
+    const end = Math.min(offset + FLOE_ENC_SEG_LEN, ciphertext.length);
+    const segment = ciphertext.subarray(offset, end);
+    const lastSegment = end === ciphertext.length;
+    if (segment.length < FLOE_SEG_OVERHEAD) {
+      throw new Error('Invalid FLOE segment length');
+    }
+
+    const segmentPrefix = new DataView(segment.buffer, segment.byteOffset, 4).getUint32(0, false);
+    if (
+      (lastSegment && segmentPrefix !== segment.length) ||
+      (!lastSegment && segmentPrefix !== 0xffffffff)
+    ) {
+      throw new Error('Invalid FLOE segment prefix');
+    }
+
+    const encryptedSegment = segment.subarray(4);
+    const keyGroup = Math.floor(segmentNumber / FLOE_MASK_ROTATION);
+    if (keyGroup !== cachedKeyGroup) {
+      // eslint-disable-next-line no-await-in-loop
+      const segmentKey = await floeSegmentKey(messageKey, iv, segmentNumber);
+      // eslint-disable-next-line no-await-in-loop
+      cachedAeadKey = await window.crypto.subtle.importKey('raw', segmentKey, 'AES-GCM', false, [
+        'decrypt',
+      ]);
+      cachedKeyGroup = keyGroup;
+    }
+    // eslint-disable-next-line no-await-in-loop
+    const plaintext = await window.crypto.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: encryptedSegment.subarray(0, FLOE_AEAD_IV_LEN),
+        additionalData: segmentAad(segmentNumber, lastSegment),
+      },
+      cachedAeadKey,
+      encryptedSegment.subarray(FLOE_AEAD_IV_LEN)
+    );
+    const plaintextPart = new Uint8Array(plaintext);
+    plaintextParts.push(plaintextPart);
+    plaintextLength += plaintextPart.length;
+    segmentNumber += 1;
+  }
+
+  const hashes = info.hashes as Record<string, unknown> | undefined;
+  const sha256 = hashes?.sha256;
+  if (sha256 !== undefined && typeof sha256 !== 'string') {
+    throw new Error('Invalid SHA-256 digest');
+  }
+  if (typeof sha256 === 'string' && sha256.length > 0) {
+    const digest = await window.crypto.subtle.digest('SHA-256', ciphertext);
+    if (!bytesEqual(new Uint8Array(digest), decodeBase64(sha256))) {
+      throw new Error('Mismatched SHA-256 digest');
+    }
+  }
+
+  const output = new Uint8Array(plaintextLength);
+  let outputOffset = 0;
+  plaintextParts.forEach((part) => {
+    output.set(part, outputOffset);
+    outputOffset += part.length;
+  });
+  return output.buffer;
+};
+
 export const decryptFile = async (
   dataBuffer: ArrayBuffer,
   type: string,
-  encInfo: EncryptedAttachmentInfo
+  encInfo: object
 ): Promise<Blob> => {
-  const dataArray = await decryptAttachment(dataBuffer, encInfo);
+  const version = (encInfo as Record<string, unknown>).v;
+  const dataArray =
+    typeof version === 'string' && FLOE_VERSIONS.includes(version)
+      ? await decryptFloeAttachment(dataBuffer, encInfo)
+      : await decryptAttachment(dataBuffer, encInfo as EncryptedAttachmentInfo);
   const blob = new Blob([dataArray], { type });
   return blob;
 };
