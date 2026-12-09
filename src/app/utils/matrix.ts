@@ -242,6 +242,14 @@ const decryptFloeAttachment = async (
   const plaintextParts: Uint8Array<ArrayBuffer>[] = [];
   let plaintextLength = 0;
   let segmentNumber = 0;
+  let cachedKeyGroup = 0;
+  let cachedAeadKey = await window.crypto.subtle.importKey(
+    'raw',
+    await floeSegmentKey(messageKey, iv, 0),
+    'AES-GCM',
+    false,
+    ['decrypt']
+  );
   for (let offset = 0; offset < ciphertext.length; offset += FLOE_ENC_SEG_LEN) {
     const end = Math.min(offset + FLOE_ENC_SEG_LEN, ciphertext.length);
     const segment = ciphertext.subarray(offset, end);
@@ -259,12 +267,16 @@ const decryptFloeAttachment = async (
     }
 
     const encryptedSegment = segment.subarray(4);
-    // eslint-disable-next-line no-await-in-loop
-    const segmentKey = await floeSegmentKey(messageKey, iv, segmentNumber);
-    // eslint-disable-next-line no-await-in-loop
-    const aeadKey = await window.crypto.subtle.importKey('raw', segmentKey, 'AES-GCM', false, [
-      'decrypt',
-    ]);
+    const keyGroup = Math.floor(segmentNumber / FLOE_MASK_ROTATION);
+    if (keyGroup !== cachedKeyGroup) {
+      // eslint-disable-next-line no-await-in-loop
+      const segmentKey = await floeSegmentKey(messageKey, iv, segmentNumber);
+      // eslint-disable-next-line no-await-in-loop
+      cachedAeadKey = await window.crypto.subtle.importKey('raw', segmentKey, 'AES-GCM', false, [
+        'decrypt',
+      ]);
+      cachedKeyGroup = keyGroup;
+    }
     // eslint-disable-next-line no-await-in-loop
     const plaintext = await window.crypto.subtle.decrypt(
       {
@@ -272,7 +284,7 @@ const decryptFloeAttachment = async (
         iv: encryptedSegment.subarray(0, FLOE_AEAD_IV_LEN),
         additionalData: segmentAad(segmentNumber, lastSegment),
       },
-      aeadKey,
+      cachedAeadKey,
       encryptedSegment.subarray(FLOE_AEAD_IV_LEN)
     );
     const plaintextPart = new Uint8Array(plaintext);
@@ -282,9 +294,13 @@ const decryptFloeAttachment = async (
   }
 
   const hashes = info.hashes as Record<string, unknown> | undefined;
-  if (typeof hashes?.sha256 === 'string' && hashes.sha256.length > 0) {
+  const sha256 = hashes?.sha256;
+  if (sha256 !== undefined && typeof sha256 !== 'string') {
+    throw new Error('Invalid SHA-256 digest');
+  }
+  if (typeof sha256 === 'string' && sha256.length > 0) {
     const digest = await window.crypto.subtle.digest('SHA-256', ciphertext);
-    if (!bytesEqual(new Uint8Array(digest), decodeBase64(hashes.sha256))) {
+    if (!bytesEqual(new Uint8Array(digest), decodeBase64(sha256))) {
       throw new Error('Mismatched SHA-256 digest');
     }
   }
