@@ -93,6 +93,7 @@ import { useRoom } from '../../../hooks/useRoom';
 import { mxcToHttp } from '../../../../client/mxcToHttp';
 import { ReactionContent } from '../../../../types/matrix/common';
 import { MemberChangeType, RoomMembersAPI } from '../../../hooks/useRoomMembers';
+import { EventDecryptionSuccess } from '../../../../client/decryption';
 import { useRoomCreators } from '../../../hooks/useRoomCreators';
 import { usePowerLevelsContext } from '../../../hooks/usePowerLevels';
 import { useCanMessage } from '../hooks/useCanMessage';
@@ -1044,15 +1045,24 @@ function EditButtonHost({
   );
 
   useEffect(() => {
-    let mounted = true;
-    ct.decryption.tryDecryptEvent(roomId, event).then((decryptedEvent) => {
-      if (!mounted) return;
-      setAllow(canEditEvent(ct, decryptedEvent));
-    });
+    if (event.type !== MessageEvent.RoomMessageEncrypted) {
+      setAllow(canEditEvent(ct, event));
+      return undefined;
+    }
 
-    return () => {
-      mounted = false;
+    const encryptedEvent = ct.decryption.decryptableMessageEvent(roomId, event);
+    const updateAllow = () => {
+      const decryption = encryptedEvent.decryption.read;
+      setAllow(
+        decryption instanceof EventDecryptionSuccess ? canEditEvent(ct, decryption.event) : false
+      );
     };
+
+    const unsubscribe = encryptedEvent.decryption.subscribe(updateAllow);
+    encryptedEvent.decrypt();
+    updateAllow();
+
+    return unsubscribe;
   }, [roomId, event, ct]);
 
   if (!allow) return null;
