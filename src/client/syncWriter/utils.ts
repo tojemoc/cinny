@@ -184,11 +184,14 @@ export const writeJoinRoomSticky = async (
       const remainingMs = ObjectReader.number(event.unsigned, 'msc4354_sticky_duration_ttl_ms');
       if (!remainingMs || remainingMs <= 0) return;
 
+      const expiresAt = now + remainingMs;
+      if (expiresAt <= Date.now()) return;
+
       const obj: JoinRoomStickyObject = {
         id: event.event_id,
         roomId,
         type: event.type,
-        expiresAt: now + remainingMs,
+        expiresAt,
         event,
       };
 
