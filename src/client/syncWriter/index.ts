@@ -42,18 +42,38 @@ import { sessionValue } from '../storage/collections';
  */
 const common = <T>(arr1: T[], arr2: T[]): T[] => arr1.filter((item) => arr2.includes(item));
 
+export type WriteSyncTask = {
+  completed: Set<string>;
+  retained: Map<string, string[]>;
+};
+
+export const createWriteSyncTask = (): WriteSyncTask => ({
+  completed: new Set(),
+  retained: new Map(),
+});
+
 export const writeSync = async (
   ct: ClientContext,
   data: GetSyncOK,
   now: number,
-  completed: Set<string>
+  task: WriteSyncTask
 ): Promise<void> => {
   const { account_data: accountData, rooms, presence } = data;
 
-  const run = async (stage: string, task: () => Promise<unknown>): Promise<void> => {
-    if (completed.has(stage)) return;
-    await task();
-    completed.add(stage);
+  const run = async (stage: string, fn: () => Promise<unknown>): Promise<void> => {
+    if (task.completed.has(stage)) return;
+    await fn();
+    task.completed.add(stage);
+  };
+
+  // capture cleanup targets once per batch: ct.rooms state mutates as the
+  // batch is written, so recomputing on retry could drop unfinished targets.
+  const retain = (key: string, compute: () => string[]): string[] => {
+    const existing = task.retained.get(key);
+    if (existing) return existing;
+    const value = compute();
+    task.retained.set(key, value);
+    return value;
   };
 
   if (accountData?.events && accountData.events.length > 0) {
@@ -65,7 +85,9 @@ export const writeSync = async (
 
   if (join) {
     const joinRooms = Object.keys(join);
-    const newRooms = joinRooms.filter((r) => !ct.rooms.join.read.includes(r));
+    const newRooms = retain('join:newRooms', () =>
+      joinRooms.filter((r) => !ct.rooms.join.read.includes(r))
+    );
 
     if (newRooms.length > 0) {
       await run('join:pendingMemberRooms', () =>
@@ -80,13 +102,22 @@ export const writeSync = async (
       deleteJoinRooms(ct, getStaleJoinRooms(ct, joinRooms, join))
     );
     await run('join:deleteInviteRooms', () =>
-      deleteInviteRooms(ct, common(joinRooms, ct.rooms.invite.read))
+      deleteInviteRooms(
+        ct,
+        retain('join:deleteInviteRooms:targets', () => common(joinRooms, ct.rooms.invite.read))
+      )
     );
     await run('join:deleteKnockRooms', () =>
-      deleteKnockRooms(ct, common(joinRooms, ct.rooms.knock.read))
+      deleteKnockRooms(
+        ct,
+        retain('join:deleteKnockRooms:targets', () => common(joinRooms, ct.rooms.knock.read))
+      )
     );
     await run('join:deleteLeaveRooms', () =>
-      deleteLeaveRooms(ct, common(joinRooms, ct.rooms.leave.read))
+      deleteLeaveRooms(
+        ct,
+        retain('join:deleteLeaveRooms:targets', () => common(joinRooms, ct.rooms.leave.read))
+      )
     );
 
     await run('join:accountData', () => writeJoinAccountData(ct, joinRooms, join));
@@ -111,13 +142,22 @@ export const writeSync = async (
       deleteInviteRooms(ct, getStaleInviteRooms(ct, inviteRooms, invite))
     );
     await run('invite:deleteJoinRooms', () =>
-      deleteJoinRooms(ct, common(inviteRooms, ct.rooms.join.read))
+      deleteJoinRooms(
+        ct,
+        retain('invite:deleteJoinRooms:targets', () => common(inviteRooms, ct.rooms.join.read))
+      )
     );
     await run('invite:deleteKnockRooms', () =>
-      deleteKnockRooms(ct, common(inviteRooms, ct.rooms.knock.read))
+      deleteKnockRooms(
+        ct,
+        retain('invite:deleteKnockRooms:targets', () => common(inviteRooms, ct.rooms.knock.read))
+      )
     );
     await run('invite:deleteLeaveRooms', () =>
-      deleteLeaveRooms(ct, common(inviteRooms, ct.rooms.leave.read))
+      deleteLeaveRooms(
+        ct,
+        retain('invite:deleteLeaveRooms:targets', () => common(inviteRooms, ct.rooms.leave.read))
+      )
     );
 
     await run('invite:state', () => writeInviteRoomState(ct, inviteRooms, invite));
@@ -130,13 +170,22 @@ export const writeSync = async (
       deleteKnockRooms(ct, getStaleKnockRooms(ct, knockRooms, knock))
     );
     await run('knock:deleteJoinRooms', () =>
-      deleteJoinRooms(ct, common(knockRooms, ct.rooms.join.read))
+      deleteJoinRooms(
+        ct,
+        retain('knock:deleteJoinRooms:targets', () => common(knockRooms, ct.rooms.join.read))
+      )
     );
     await run('knock:deleteInviteRooms', () =>
-      deleteInviteRooms(ct, common(knockRooms, ct.rooms.invite.read))
+      deleteInviteRooms(
+        ct,
+        retain('knock:deleteInviteRooms:targets', () => common(knockRooms, ct.rooms.invite.read))
+      )
     );
     await run('knock:deleteLeaveRooms', () =>
-      deleteLeaveRooms(ct, common(knockRooms, ct.rooms.leave.read))
+      deleteLeaveRooms(
+        ct,
+        retain('knock:deleteLeaveRooms:targets', () => common(knockRooms, ct.rooms.leave.read))
+      )
     );
 
     await run('knock:state', () => writeKnockRoomState(ct, knockRooms, knock));
@@ -149,13 +198,22 @@ export const writeSync = async (
       deleteLeaveRooms(ct, getStaleLeaveRooms(ct, leaveRooms, leave))
     );
     await run('leave:deleteJoinRooms', () =>
-      deleteJoinRooms(ct, common(leaveRooms, ct.rooms.join.read))
+      deleteJoinRooms(
+        ct,
+        retain('leave:deleteJoinRooms:targets', () => common(leaveRooms, ct.rooms.join.read))
+      )
     );
     await run('leave:deleteInviteRooms', () =>
-      deleteInviteRooms(ct, common(leaveRooms, ct.rooms.invite.read))
+      deleteInviteRooms(
+        ct,
+        retain('leave:deleteInviteRooms:targets', () => common(leaveRooms, ct.rooms.invite.read))
+      )
     );
     await run('leave:deleteKnockRooms', () =>
-      deleteKnockRooms(ct, common(leaveRooms, ct.rooms.knock.read))
+      deleteKnockRooms(
+        ct,
+        retain('leave:deleteKnockRooms:targets', () => common(leaveRooms, ct.rooms.knock.read))
+      )
     );
 
     await run('leave:accountData', () => writeLeaveAccountData(ct, leaveRooms, leave));

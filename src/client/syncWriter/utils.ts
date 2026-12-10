@@ -566,12 +566,11 @@ export const writePresence = async (
 export const deleteKnockRooms = async (ct: ClientContext, rooms: string[]): Promise<void> => {
   if (rooms.length === 0) return;
 
-  const promises = rooms.map((roomId) =>
-    ct.storage.knockRoomState.read.queryIndexKeys('roomId', roomId)
-  );
-
-  const result = await Promise.allSettled(promises);
-  const keys = result.filter((r) => r.status === 'fulfilled').flatMap((r) => r.value);
+  const keys = (
+    await Promise.all(
+      rooms.map((roomId) => ct.storage.knockRoomState.read.queryIndexKeys('roomId', roomId))
+    )
+  ).flat();
 
   await ct.storage.knockRoomState.write.deleteMultiple(keys);
 };
@@ -579,12 +578,11 @@ export const deleteKnockRooms = async (ct: ClientContext, rooms: string[]): Prom
 export const deleteInviteRooms = async (ct: ClientContext, rooms: string[]): Promise<void> => {
   if (rooms.length === 0) return;
 
-  const promises = rooms.map((roomId) =>
-    ct.storage.inviteRoomState.read.queryIndexKeys('roomId', roomId)
-  );
-
-  const result = await Promise.allSettled(promises);
-  const keys = result.filter((r) => r.status === 'fulfilled').flatMap((r) => r.value);
+  const keys = (
+    await Promise.all(
+      rooms.map((roomId) => ct.storage.inviteRoomState.read.queryIndexKeys('roomId', roomId))
+    )
+  ).flat();
 
   await ct.storage.inviteRoomState.write.deleteMultiple(keys);
 };
@@ -593,22 +591,18 @@ export const deleteLeaveRooms = async (ct: ClientContext, rooms: string[]): Prom
   if (rooms.length === 0) return;
 
   const accountDataObjectsId = (
-    await Promise.allSettled(
+    await Promise.all(
       rooms.map((roomId) => ct.storage.leaveAccountData.read.queryIndexKeys('roomId', roomId))
     )
-  )
-    .filter((r) => r.status === 'fulfilled')
-    .flatMap((r) => r.value);
+  ).flat();
 
   await ct.storage.leaveAccountData.write.deleteMultiple(accountDataObjectsId);
 
   const roomStateObjectsId = (
-    await Promise.allSettled(
+    await Promise.all(
       rooms.map((roomId) => ct.storage.leaveRoomState.read.queryIndexKeys('roomId', roomId))
     )
-  )
-    .filter((r) => r.status === 'fulfilled')
-    .flatMap((r) => r.value);
+  ).flat();
 
   await ct.storage.leaveRoomState.write.deleteMultiple(roomStateObjectsId);
 };
@@ -617,60 +611,50 @@ export const deleteJoinRooms = async (ct: ClientContext, rooms: string[]): Promi
   if (rooms.length === 0) return;
 
   const accountDataObjectsId = (
-    await Promise.allSettled(
+    await Promise.all(
       rooms.map((roomId) => ct.storage.joinAccountData.read.queryIndexKeys('roomId', roomId))
     )
-  )
-    .filter((r) => r.status === 'fulfilled')
-    .flatMap((r) => r.value);
+  ).flat();
 
   await ct.storage.joinAccountData.write.deleteMultiple(accountDataObjectsId);
 
   await ct.storage.joinRoomSummary.write.deleteMultiple(rooms);
 
   const roomStateObjectsId = (
-    await Promise.allSettled(
+    await Promise.all(
       rooms.map((roomId) => ct.storage.joinRoomState.read.queryIndexKeys('roomId', roomId))
     )
-  )
-    .filter((r) => r.status === 'fulfilled')
-    .flatMap((r) => r.value);
+  ).flat();
 
   await ct.storage.joinRoomState.write.deleteMultiple(roomStateObjectsId);
 
   const roomMemberObjectsId = (
-    await Promise.allSettled(
+    await Promise.all(
       rooms.map((roomId) => ct.storage.joinRoomMember.read.queryIndexKeys('roomId', roomId))
     )
-  )
-    .filter((r) => r.status === 'fulfilled')
-    .flatMap((r) => r.value);
+  ).flat();
 
   await ct.storage.joinRoomMember.write.deleteMultiple(roomMemberObjectsId);
 
   await ct.storage.joinRoomLatestEvent.write.deleteMultiple(rooms);
 
   const readReceiptObjectsId = (
-    await Promise.allSettled(
+    await Promise.all(
       rooms.map((roomId) => ct.storage.readReceipt.read.queryIndexKeys('roomId', roomId))
     )
-  )
-    .filter((r) => r.status === 'fulfilled')
-    .flatMap((r) => r.value);
+  ).flat();
 
   await ct.storage.readReceipt.write.deleteMultiple(readReceiptObjectsId);
 
   await ct.storage.unreadNotifications.write.deleteMultiple(rooms);
 
   const unreadThreadNotificationsObjectIds = (
-    await Promise.allSettled(
+    await Promise.all(
       rooms.map((roomId) =>
         ct.storage.unreadThreadNotifications.read.queryIndexKeys('roomId', roomId)
       )
     )
-  )
-    .filter((r) => r.status === 'fulfilled')
-    .flatMap((r) => r.value);
+  ).flat();
 
   await ct.storage.unreadThreadNotifications.write.deleteMultiple(
     unreadThreadNotificationsObjectIds

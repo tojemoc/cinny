@@ -21,7 +21,7 @@ import { ObjectReader } from 'neurone/lib/utils';
 import { InboundVerification, OutboundVerification } from 'neurone/lib/crypto/machine/verification';
 import to from 'await-to-js';
 import { ClientContext } from './context';
-import { writeSync } from './syncWriter';
+import { createWriteSyncTask, writeSync } from './syncWriter';
 import { sessionValue } from './storage/collections';
 import { syncLatestEvent } from './syncLatestEvent';
 import { SyncValue } from './sync';
@@ -95,7 +95,7 @@ export class SyncResponseManager implements Disposable {
     let prepared = false;
     let attempt = 0;
     const receivedAt = Date.now();
-    const completedStages = new Set<string>();
+    const writeTask = createWriteSyncTask();
 
     while (!this.stopped) {
       try {
@@ -105,7 +105,7 @@ export class SyncResponseManager implements Disposable {
           prepared = true;
         }
         // eslint-disable-next-line no-await-in-loop
-        await writeSync(this.ct, response, receivedAt, completedStages);
+        await writeSync(this.ct, response, receivedAt, writeTask);
         // eslint-disable-next-line no-await-in-loop
         await this.afterWrite(response.next_batch);
 
