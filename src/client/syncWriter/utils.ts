@@ -151,7 +151,8 @@ export const writeJoinRoomState = async (
 export const writeJoinRoomSticky = async (
   ct: ClientContext,
   joinRooms: string[],
-  join: Record<string, JoinRoom>
+  join: Record<string, JoinRoom>,
+  now: number
 ): Promise<void> => {
   const expiredEventKeys = await ct.storage.joinRoomSticky.read.queryIndexKeys(
     'expiresAt',
@@ -187,7 +188,7 @@ export const writeJoinRoomSticky = async (
         id: event.event_id,
         roomId,
         type: event.type,
-        expiresAt: Date.now() + remainingMs,
+        expiresAt: now + remainingMs,
         event,
       };
 
@@ -341,7 +342,14 @@ export const writeReadReceipt = async (
     });
   });
 
-  await ct.storage.readReceipt.write.putMultiple(readReceiptObjects);
+  const existingReceipts = await ct.storage.readReceipt.read.getMultiple(
+    readReceiptObjects.map((receipt) => receipt.id)
+  );
+  const writableReceipts = readReceiptObjects.filter(
+    (receipt, index) => !existingReceipts[index] || existingReceipts[index].ts <= receipt.ts
+  );
+
+  await ct.storage.readReceipt.write.putMultiple(writableReceipts);
 };
 
 export const writeUnreadNotifications = async (

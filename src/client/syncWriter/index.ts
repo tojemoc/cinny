@@ -42,7 +42,7 @@ import { sessionValue } from '../storage/collections';
  */
 const common = <T>(arr1: T[], arr2: T[]): T[] => arr1.filter((item) => arr2.includes(item));
 
-export const writeSync = async (ct: ClientContext, data: GetSyncOK): Promise<void> => {
+export const writeSync = async (ct: ClientContext, data: GetSyncOK, now: number): Promise<void> => {
   const { account_data: accountData, rooms, presence } = data;
 
   if (accountData?.events && accountData.events.length > 0) {
@@ -70,7 +70,7 @@ export const writeSync = async (ct: ClientContext, data: GetSyncOK): Promise<voi
     await writeJoinAccountData(ct, joinRooms, join);
     await writeJoinRoomSummary(ct, joinRooms, join);
     await writeJoinRoomState(ct, joinRooms, join);
-    await writeJoinRoomSticky(ct, joinRooms, join);
+    await writeJoinRoomSticky(ct, joinRooms, join, now);
     await writeJoinRoomMember(ct, joinRooms, join);
     await writeJoinRoomLatestEvent(ct, joinRooms, join, true);
 

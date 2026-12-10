@@ -94,6 +94,7 @@ export class SyncResponseManager implements Disposable {
   private async processResponse(response: GetSyncOK): Promise<boolean> {
     let prepared = false;
     let attempt = 0;
+    const receivedAt = Date.now();
 
     while (!this.stopped) {
       try {
@@ -103,7 +104,7 @@ export class SyncResponseManager implements Disposable {
           prepared = true;
         }
         // eslint-disable-next-line no-await-in-loop
-        await writeSync(this.ct, response);
+        await writeSync(this.ct, response, receivedAt);
         // eslint-disable-next-line no-await-in-loop
         await this.afterWrite(response.next_batch);
 
