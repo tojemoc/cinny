@@ -44,6 +44,10 @@ export class SyncResponseManager implements Disposable {
 
   private readonly disposer = new Disposer();
 
+  private readonly retryAbortController = new AbortController();
+
+  private stopped = false;
+
   constructor(
     ct: ClientContext,
     syncTokenObservable: ObservableValue<string | undefined>,
@@ -60,18 +64,61 @@ export class SyncResponseManager implements Disposable {
     const [, response] = syncValue ?? [];
     if (!response) return;
 
-    try {
-      await this.beforeWrite(response);
-      await writeSync(this.ct, response);
-      await this.afterWrite(response.next_batch);
-    } catch (error) {
-      console.error('Failed to write sync properly!');
-      console.error(error);
-    }
+    const processed = await this.processResponse(response);
+    if (!processed) return;
 
     queueMicrotask(() => {
       this.callbacks.onSyncToken(response.next_batch);
     });
+  }
+
+  private waitForRetry(attempt: number): Promise<void> {
+    const delay = Math.min(1000 * 2 ** attempt, 30000);
+    if (this.retryAbortController.signal.aborted) return Promise.resolve();
+
+    return new Promise((resolve) => {
+      const { signal } = this.retryAbortController;
+      let timeout: ReturnType<typeof setTimeout>;
+      const handleAbort = () => {
+        clearTimeout(timeout);
+        resolve();
+      };
+      timeout = setTimeout(() => {
+        signal.removeEventListener('abort', handleAbort);
+        resolve();
+      }, delay);
+      signal.addEventListener('abort', handleAbort, { once: true });
+    });
+  }
+
+  private async processResponse(response: GetSyncOK): Promise<boolean> {
+    let prepared = false;
+    let attempt = 0;
+
+    while (!this.stopped) {
+      try {
+        if (!prepared) {
+          // eslint-disable-next-line no-await-in-loop
+          await this.beforeWrite(response);
+          prepared = true;
+        }
+        // eslint-disable-next-line no-await-in-loop
+        await writeSync(this.ct, response);
+        // eslint-disable-next-line no-await-in-loop
+        await this.afterWrite(response.next_batch);
+
+        return !this.stopped;
+      } catch (error) {
+        console.error('Failed to write sync properly! Retrying...');
+        console.error(error);
+
+        // eslint-disable-next-line no-await-in-loop
+        await this.waitForRetry(attempt);
+        attempt += 1;
+      }
+    }
+
+    return false;
   }
 
   private async beforeWrite(data: GetSyncOK) {
@@ -107,7 +154,7 @@ export class SyncResponseManager implements Disposable {
     await this.ct.machine.outgoingRequests.processAll();
 
     const currentSyncToken = this.syncTokenObservable.read;
-    this.ct.storage.sessionValue.write.put({
+    await this.ct.storage.sessionValue.write.put({
       id: sessionValue.syncToken.id,
       value: nextBatch,
     });
@@ -150,6 +197,8 @@ export class SyncResponseManager implements Disposable {
   }
 
   dispose(): void {
+    this.stopped = true;
+    this.retryAbortController.abort();
     this.disposer.run();
   }
 }
