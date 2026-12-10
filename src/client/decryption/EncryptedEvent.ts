@@ -88,6 +88,14 @@ export class EncryptedEvent<T extends ClientEventWithoutRoomId> {
     await this.decryptPromise;
   }
 
+  public async retryDecrypt(): Promise<void> {
+    if (this.decryptPromise) {
+      await this.decryptPromise;
+    }
+
+    await this.decrypt();
+  }
+
   private async runDecryption(): Promise<void> {
     this.decryption.publish(this.publishKey, new EventDecryptionPending());
 
