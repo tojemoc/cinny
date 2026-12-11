@@ -39,18 +39,16 @@ jobs:
           if ref_json=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" 2>"$api_error"); then
             object_type=$(printf '%s' "$ref_json" | jq -r '.object.type')
             object_sha=$(printf '%s' "$ref_json" | jq -r '.object.sha')
-            case "$object_type" in
-              commit)
-                tag_sha="$object_sha"
-                ;;
-              tag)
-                tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object_sha" --jq '.object.sha')
-                ;;
-              *)
-                echo "::error::Unsupported tag object type: $object_type"
-                exit 1
-                ;;
-            esac
+            while [[ "$object_type" == "tag" ]]; do
+              object_json=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object_sha")
+              object_type=$(printf '%s' "$object_json" | jq -r '.object.type')
+              object_sha=$(printf '%s' "$object_json" | jq -r '.object.sha')
+            done
+            if [[ "$object_type" != "commit" ]]; then
+              echo "::error::Unsupported tag object type: $object_type"
+              exit 1
+            fi
+            tag_sha="$object_sha"
             if [[ "$tag_sha" != "$BUILD_SHA" ]]; then
               echo "::error::Tag $RELEASE_TAG already exists at $tag_sha, not $BUILD_SHA"
               exit 1
