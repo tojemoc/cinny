@@ -54,6 +54,23 @@ import { ThreadId } from '../../types/matrix/room';
 import { getLatestEventSyncFilter } from '../filter';
 import { replacement } from '../room/relations';
 
+// Row keys are reused across memberships, so a pending retry may only run
+// while the membership it was created for is unchanged. State rows are only
+// ever written for a room while its membership is current, so a section-state
+// write is the generation marker: rejoining or being re-invited rewrites the
+// rows a stale retry would otherwise delete.
+const membershipWrites = new Map<string, number>();
+
+const membershipWriteGeneration = (section: 'join' | 'invite', roomId: string): number =>
+  membershipWrites.get(`${section}:${roomId}`) ?? 0;
+
+const bumpMembershipWriteGeneration = (section: 'join' | 'invite', roomIds: string[]): void => {
+  roomIds.forEach((roomId) => {
+    const key = `${section}:${roomId}`;
+    membershipWrites.set(key, (membershipWrites.get(key) ?? 0) + 1);
+  });
+};
+
 export const writeAccountData = async (
   ct: ClientContext,
   events: AccountDataEvent[]
@@ -144,6 +161,11 @@ export const writeJoinRoomState = async (
       return obj;
     });
   });
+
+  bumpMembershipWriteGeneration(
+    'join',
+    roomStateObjects.map((obj) => obj.roomId)
+  );
 
   await ct.storage.joinRoomState.write.putMultiple(roomStateObjects);
 };
@@ -470,6 +492,11 @@ export const writeInviteRoomState = async (
     });
   });
 
+  bumpMembershipWriteGeneration(
+    'invite',
+    inviteStateObjects.map((obj) => obj.roomId)
+  );
+
   await ct.storage.inviteRoomState.write.putMultiple(inviteStateObjects);
 };
 
@@ -565,24 +592,6 @@ export const writePresence = async (
 
     await ct.storage.presence.write.putMultiple(presenceObjects);
   }
-};
-
-// Optimistic cleanup started outside sync (e.g. leaving a room) has no batch
-// retry owner, so it retries itself until the remaining writes succeed.
-export const cleanupWithRetry = (cleanup: () => Promise<void>): void => {
-  const attempt = async (attempts: number): Promise<void> => {
-    try {
-      await cleanup();
-    } catch (error) {
-      console.error('Failed to clean up rooms properly! Retrying...');
-      console.error(error);
-      const delay = Math.min(1000 * 2 ** attempts, 30000);
-      setTimeout(() => {
-        attempt(attempts + 1);
-      }, delay);
-    }
-  };
-  attempt(0);
 };
 
 export const deleteKnockRooms = async (ct: ClientContext, rooms: string[]): Promise<void> => {
@@ -769,4 +778,43 @@ export const getStaleLeaveRooms = (
   });
 
   return notLeavedRooms;
+};
+
+// Optimistic cleanup started outside sync (e.g. leaving a room) has no batch
+// retry owner, so it retries itself until the remaining writes succeed.
+// validate gates each attempt: returning false stops the cleanup for good.
+export const cleanupWithRetry = (
+  cleanup: () => Promise<void>,
+  validate?: () => Promise<boolean>
+): void => {
+  const attempt = async (attempts: number): Promise<void> => {
+    try {
+      if (validate && !(await validate())) return;
+      await cleanup();
+    } catch (error) {
+      console.error('Failed to clean up rooms properly! Retrying...');
+      console.error(error);
+      const delay = Math.min(1000 * 2 ** attempts, 30000);
+      setTimeout(() => {
+        attempt(attempts + 1);
+      }, delay);
+    }
+  };
+  attempt(0);
+};
+
+export const deleteJoinRoomsWithRetry = (ct: ClientContext, roomId: string): void => {
+  const generation = membershipWriteGeneration('join', roomId);
+  cleanupWithRetry(
+    () => deleteJoinRooms(ct, [roomId]),
+    async () => membershipWriteGeneration('join', roomId) === generation
+  );
+};
+
+export const deleteInviteRoomsWithRetry = (ct: ClientContext, roomId: string): void => {
+  const generation = membershipWriteGeneration('invite', roomId);
+  cleanupWithRetry(
+    () => deleteInviteRooms(ct, [roomId]),
+    async () => membershipWriteGeneration('invite', roomId) === generation
+  );
 };
