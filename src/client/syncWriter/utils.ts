@@ -348,9 +348,13 @@ export const writeReadReceipt = async (
   const existingReceipts = await ct.storage.readReceipt.read.getMultiple(
     readReceiptObjects.map((receipt) => receipt.id)
   );
-  const writableReceipts = readReceiptObjects.filter(
-    (receipt, index) => !existingReceipts[index] || existingReceipts[index].ts <= receipt.ts
-  );
+  // ts is optional in receipts; a missing ts is normalized to 0 and proves
+  // nothing about ordering, so only a strictly newer known timestamp blocks a write.
+  const writableReceipts = readReceiptObjects.filter((receipt, index) => {
+    const existing = existingReceipts[index];
+    if (!existing || existing.ts === 0 || receipt.ts === 0) return true;
+    return existing.ts <= receipt.ts;
+  });
 
   await ct.storage.readReceipt.write.putMultiple(writableReceipts);
 };
@@ -561,6 +565,24 @@ export const writePresence = async (
 
     await ct.storage.presence.write.putMultiple(presenceObjects);
   }
+};
+
+// Optimistic cleanup started outside sync (e.g. leaving a room) has no batch
+// retry owner, so it retries itself until the remaining writes succeed.
+export const cleanupWithRetry = (cleanup: () => Promise<void>): void => {
+  const attempt = async (attempts: number): Promise<void> => {
+    try {
+      await cleanup();
+    } catch (error) {
+      console.error('Failed to clean up rooms properly! Retrying...');
+      console.error(error);
+      const delay = Math.min(1000 * 2 ** attempts, 30000);
+      setTimeout(() => {
+        attempt(attempts + 1);
+      }, delay);
+    }
+  };
+  attempt(0);
 };
 
 export const deleteKnockRooms = async (ct: ClientContext, rooms: string[]): Promise<void> => {

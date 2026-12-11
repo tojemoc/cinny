@@ -64,7 +64,7 @@ import { getJoinRoomMemberId } from '../../../../client/storage/collections';
 import { useObservableValuePromise } from '../../../hooks/useObservableValue';
 import { Membership } from '../../../../types/matrix/room';
 import { AccountDataType } from '../../../../types/matrix/accountData';
-import { deleteInviteRooms } from '../../../../client/syncWriter/utils';
+import { cleanupWithRetry, deleteInviteRooms } from '../../../../client/syncWriter/utils';
 
 const COMPACT_CARD_WIDTH = 548;
 
@@ -109,7 +109,7 @@ function InviteCard({
       const [err] = await parseMatrixResp(resp);
       if (err) throw new Error(err.data.error ?? err.data.errcode);
 
-      deleteInviteRooms(ct, [invite.roomId]);
+      cleanupWithRetry(() => deleteInviteRooms(ct, [invite.roomId]));
 
       if (dmUserId) {
         await addRoomIdToMDirect(ct, invite.roomId, dmUserId);
@@ -122,7 +122,7 @@ function InviteCard({
       const resp = await ct.requestAuthJSON(postLeave({ pathParams: { roomId: invite.roomId } }));
       const [err] = await parseMatrixResp(resp);
       if (err) throw new Error(err.data.error ?? err.data.errcode);
-      deleteInviteRooms(ct, [invite.roomId]);
+      cleanupWithRetry(() => deleteInviteRooms(ct, [invite.roomId]));
     }, [ct, invite])
   );
 
@@ -425,7 +425,7 @@ function UnknownInvites({
       await rateLimitedActions(roomIds, async (roomId) => {
         const resp = await ct.requestAuthJSON(postLeave({ pathParams: { roomId } }));
         const [err] = await parseMatrixResp(resp);
-        if (!err) deleteInviteRooms(ct, [roomId]);
+        if (!err) cleanupWithRetry(() => deleteInviteRooms(ct, [roomId]));
         return err;
       });
     }, [ct, invites])
@@ -506,7 +506,7 @@ function SpamInvites({
       await rateLimitedActions(roomIds, async (roomId) => {
         const resp = await ct.requestAuthJSON(postLeave({ pathParams: { roomId } }));
         const [err] = await parseMatrixResp(resp);
-        if (!err) deleteInviteRooms(ct, [roomId]);
+        if (!err) cleanupWithRetry(() => deleteInviteRooms(ct, [roomId]));
         return err;
       });
     }, [ct, invites])
