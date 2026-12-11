@@ -21,7 +21,7 @@ import { ObjectReader } from 'neurone/lib/utils';
 import { InboundVerification, OutboundVerification } from 'neurone/lib/crypto/machine/verification';
 import to from 'await-to-js';
 import { ClientContext } from './context';
-import { writeSync } from './syncWriter';
+import { createWriteSyncTask, writeSync } from './syncWriter';
 import { sessionValue } from './storage/collections';
 import { syncLatestEvent } from './syncLatestEvent';
 import { SyncValue } from './sync';
@@ -44,6 +44,10 @@ export class SyncResponseManager implements Disposable {
 
   private readonly disposer = new Disposer();
 
+  private readonly retryAbortController = new AbortController();
+
+  private stopped = false;
+
   constructor(
     ct: ClientContext,
     syncTokenObservable: ObservableValue<string | undefined>,
@@ -53,31 +57,70 @@ export class SyncResponseManager implements Disposable {
     this.syncTokenObservable = syncTokenObservable;
     this.callbacks = callbacks;
 
-    this.disposer.collect(
-      this.syncTokenObservable.subscribe(this.handleSyncToken.bind(this)),
-      this.ct.sync.observable.subscribe(this.handleSync.bind(this))
-    );
+    this.disposer.collect(this.ct.sync.observable.subscribe(this.handleSync.bind(this)));
   }
-
-  private handleSyncToken = (sinceToken?: string) => {
-    if (sinceToken === undefined) return;
-    if (this.firstSync) {
-      // We will call onSyncToken explicitly
-      // after syncLatestEvent completes to prevent race
-      return;
-    }
-    this.callbacks.onSyncToken(sinceToken);
-  };
 
   private async handleSync(syncValue: SyncValue) {
     const [, response] = syncValue ?? [];
     if (!response) return;
 
-    // TODO: make it error safe or we can miss saving since token.
-    // resulting in staled sync loop
-    await this.beforeWrite(response);
-    await writeSync(this.ct, response);
-    await this.afterWrite(response.next_batch);
+    const processed = await this.processResponse(response);
+    if (!processed) return;
+
+    queueMicrotask(() => {
+      this.callbacks.onSyncToken(response.next_batch);
+    });
+  }
+
+  private waitForRetry(attempt: number): Promise<void> {
+    const delay = Math.min(1000 * 2 ** attempt, 30000);
+    if (this.retryAbortController.signal.aborted) return Promise.resolve();
+
+    return new Promise((resolve) => {
+      const { signal } = this.retryAbortController;
+      let timeout: ReturnType<typeof setTimeout>;
+      const handleAbort = () => {
+        clearTimeout(timeout);
+        resolve();
+      };
+      timeout = setTimeout(() => {
+        signal.removeEventListener('abort', handleAbort);
+        resolve();
+      }, delay);
+      signal.addEventListener('abort', handleAbort, { once: true });
+    });
+  }
+
+  private async processResponse(response: GetSyncOK): Promise<boolean> {
+    let prepared = false;
+    let attempt = 0;
+    const receivedAt = Date.now();
+    const writeTask = createWriteSyncTask();
+
+    while (!this.stopped) {
+      try {
+        if (!prepared) {
+          // eslint-disable-next-line no-await-in-loop
+          await this.beforeWrite(response);
+          prepared = true;
+        }
+        // eslint-disable-next-line no-await-in-loop
+        await writeSync(this.ct, response, receivedAt, writeTask);
+        // eslint-disable-next-line no-await-in-loop
+        await this.afterWrite(response.next_batch);
+
+        return !this.stopped;
+      } catch (error) {
+        console.error('Failed to write sync properly! Retrying...');
+        console.error(error);
+
+        // eslint-disable-next-line no-await-in-loop
+        await this.waitForRetry(attempt);
+        attempt += 1;
+      }
+    }
+
+    return false;
   }
 
   private async beforeWrite(data: GetSyncOK) {
@@ -113,7 +156,7 @@ export class SyncResponseManager implements Disposable {
     await this.ct.machine.outgoingRequests.processAll();
 
     const currentSyncToken = this.syncTokenObservable.read;
-    this.ct.storage.sessionValue.write.put({
+    await this.ct.storage.sessionValue.write.put({
       id: sessionValue.syncToken.id,
       value: nextBatch,
     });
@@ -122,7 +165,6 @@ export class SyncResponseManager implements Disposable {
       const [err] = await to(syncLatestEvent(this.ct, currentSyncToken));
       if (err) console.error(err);
       this.firstSync = false;
-      this.callbacks.onSyncToken(nextBatch);
     }
   }
 
@@ -157,6 +199,8 @@ export class SyncResponseManager implements Disposable {
   }
 
   dispose(): void {
+    this.stopped = true;
+    this.retryAbortController.abort();
     this.disposer.run();
   }
 }

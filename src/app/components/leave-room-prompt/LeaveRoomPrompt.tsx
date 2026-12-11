@@ -30,7 +30,7 @@ import { parseMatrixResp } from 'neurone/lib/matrix-request';
 import { AsyncStatus, useAsyncCallback } from '../../hooks/useAsyncCallback';
 import { stopPropagation } from '../../utils/keyboard';
 import { useClient } from '../../hooks/useClient';
-import { deleteJoinRooms } from '../../../client/syncWriter/utils';
+import { deleteJoinRoomsWithRetry } from '../../../client/syncWriter/utils';
 import { useAlive } from '../../hooks/useAlive';
 
 type LeaveRoomPromptProps = {
@@ -45,9 +45,9 @@ export function LeaveRoomPrompt({ roomId, onDone, onCancel }: LeaveRoomPromptPro
   const [leaveState, leaveRoom] = useAsyncCallback<void, Error, []>(
     useCallback(async () => {
       const response = await ct.requestAuthJSON(postLeave({ pathParams: { roomId } }));
-      deleteJoinRooms(ct, [roomId]);
       const [err] = await parseMatrixResp(response);
       if (err) throw new Error(err.data.error ?? err.data.errcode);
+      deleteJoinRoomsWithRetry(ct, roomId);
     }, [ct, roomId])
   );
 

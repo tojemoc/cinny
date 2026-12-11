@@ -47,10 +47,10 @@ export class DecryptionManager implements Disposable {
 
   private decryptSession(roomId: string, sessionId: string): void {
     const m = this.messageEvents.getEventsForSession(roomId, sessionId);
-    m.forEach((event) => event.decrypt());
+    m.forEach((event) => event.retryDecrypt());
 
     const s = this.stateEvents.getEventsForSession(roomId, sessionId);
-    s.forEach((event) => event.decrypt());
+    s.forEach((event) => event.retryDecrypt());
   }
 
   private registerEvent<T extends ClientEventWithoutRoomId>(

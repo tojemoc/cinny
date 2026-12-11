@@ -54,6 +54,23 @@ import { ThreadId } from '../../types/matrix/room';
 import { getLatestEventSyncFilter } from '../filter';
 import { replacement } from '../room/relations';
 
+// Row keys are reused across memberships, so a pending retry may only run
+// while the membership it was created for is unchanged. State rows are only
+// ever written for a room while its membership is current, so a section-state
+// write is the generation marker: rejoining or being re-invited rewrites the
+// rows a stale retry would otherwise delete.
+const membershipWrites = new Map<string, number>();
+
+const membershipWriteGeneration = (section: 'join' | 'invite', roomId: string): number =>
+  membershipWrites.get(`${section}:${roomId}`) ?? 0;
+
+const bumpMembershipWriteGeneration = (section: 'join' | 'invite', roomIds: string[]): void => {
+  roomIds.forEach((roomId) => {
+    const key = `${section}:${roomId}`;
+    membershipWrites.set(key, (membershipWrites.get(key) ?? 0) + 1);
+  });
+};
+
 export const writeAccountData = async (
   ct: ClientContext,
   events: AccountDataEvent[]
@@ -151,7 +168,8 @@ export const writeJoinRoomState = async (
 export const writeJoinRoomSticky = async (
   ct: ClientContext,
   joinRooms: string[],
-  join: Record<string, JoinRoom>
+  join: Record<string, JoinRoom>,
+  now: number
 ): Promise<void> => {
   const expiredEventKeys = await ct.storage.joinRoomSticky.read.queryIndexKeys(
     'expiresAt',
@@ -183,11 +201,14 @@ export const writeJoinRoomSticky = async (
       const remainingMs = ObjectReader.number(event.unsigned, 'msc4354_sticky_duration_ttl_ms');
       if (!remainingMs || remainingMs <= 0) return;
 
+      const expiresAt = now + remainingMs;
+      if (expiresAt <= Date.now()) return;
+
       const obj: JoinRoomStickyObject = {
         id: event.event_id,
         roomId,
         type: event.type,
-        expiresAt: Date.now() + remainingMs,
+        expiresAt,
         event,
       };
 
@@ -222,6 +243,11 @@ export const writeJoinRoomMember = async (
       return obj;
     });
   });
+
+  bumpMembershipWriteGeneration(
+    'join',
+    roomMemberObjects.filter((obj) => obj.userId === ct.session.userId).map((obj) => obj.roomId)
+  );
 
   await ct.storage.joinRoomMember.write.putMultiple(roomMemberObjects);
 };
@@ -341,7 +367,18 @@ export const writeReadReceipt = async (
     });
   });
 
-  await ct.storage.readReceipt.write.putMultiple(readReceiptObjects);
+  const existingReceipts = await ct.storage.readReceipt.read.getMultiple(
+    readReceiptObjects.map((receipt) => receipt.id)
+  );
+  // ts is optional in receipts; a missing ts is normalized to 0 and proves
+  // nothing about ordering, so only a strictly newer known timestamp blocks a write.
+  const writableReceipts = readReceiptObjects.filter((receipt, index) => {
+    const existing = existingReceipts[index];
+    if (!existing || existing.ts === 0 || receipt.ts === 0) return true;
+    return existing.ts <= receipt.ts;
+  });
+
+  await ct.storage.readReceipt.write.putMultiple(writableReceipts);
 };
 
 export const writeUnreadNotifications = async (
@@ -455,6 +492,11 @@ export const writeInviteRoomState = async (
     });
   });
 
+  bumpMembershipWriteGeneration(
+    'invite',
+    inviteStateObjects.map((obj) => obj.roomId)
+  );
+
   await ct.storage.inviteRoomState.write.putMultiple(inviteStateObjects);
 };
 
@@ -555,12 +597,11 @@ export const writePresence = async (
 export const deleteKnockRooms = async (ct: ClientContext, rooms: string[]): Promise<void> => {
   if (rooms.length === 0) return;
 
-  const promises = rooms.map((roomId) =>
-    ct.storage.knockRoomState.read.queryIndexKeys('roomId', roomId)
-  );
-
-  const result = await Promise.allSettled(promises);
-  const keys = result.filter((r) => r.status === 'fulfilled').flatMap((r) => r.value);
+  const keys = (
+    await Promise.all(
+      rooms.map((roomId) => ct.storage.knockRoomState.read.queryIndexKeys('roomId', roomId))
+    )
+  ).flat();
 
   await ct.storage.knockRoomState.write.deleteMultiple(keys);
 };
@@ -568,12 +609,11 @@ export const deleteKnockRooms = async (ct: ClientContext, rooms: string[]): Prom
 export const deleteInviteRooms = async (ct: ClientContext, rooms: string[]): Promise<void> => {
   if (rooms.length === 0) return;
 
-  const promises = rooms.map((roomId) =>
-    ct.storage.inviteRoomState.read.queryIndexKeys('roomId', roomId)
-  );
-
-  const result = await Promise.allSettled(promises);
-  const keys = result.filter((r) => r.status === 'fulfilled').flatMap((r) => r.value);
+  const keys = (
+    await Promise.all(
+      rooms.map((roomId) => ct.storage.inviteRoomState.read.queryIndexKeys('roomId', roomId))
+    )
+  ).flat();
 
   await ct.storage.inviteRoomState.write.deleteMultiple(keys);
 };
@@ -582,22 +622,18 @@ export const deleteLeaveRooms = async (ct: ClientContext, rooms: string[]): Prom
   if (rooms.length === 0) return;
 
   const accountDataObjectsId = (
-    await Promise.allSettled(
+    await Promise.all(
       rooms.map((roomId) => ct.storage.leaveAccountData.read.queryIndexKeys('roomId', roomId))
     )
-  )
-    .filter((r) => r.status === 'fulfilled')
-    .flatMap((r) => r.value);
+  ).flat();
 
   await ct.storage.leaveAccountData.write.deleteMultiple(accountDataObjectsId);
 
   const roomStateObjectsId = (
-    await Promise.allSettled(
+    await Promise.all(
       rooms.map((roomId) => ct.storage.leaveRoomState.read.queryIndexKeys('roomId', roomId))
     )
-  )
-    .filter((r) => r.status === 'fulfilled')
-    .flatMap((r) => r.value);
+  ).flat();
 
   await ct.storage.leaveRoomState.write.deleteMultiple(roomStateObjectsId);
 };
@@ -606,60 +642,50 @@ export const deleteJoinRooms = async (ct: ClientContext, rooms: string[]): Promi
   if (rooms.length === 0) return;
 
   const accountDataObjectsId = (
-    await Promise.allSettled(
+    await Promise.all(
       rooms.map((roomId) => ct.storage.joinAccountData.read.queryIndexKeys('roomId', roomId))
     )
-  )
-    .filter((r) => r.status === 'fulfilled')
-    .flatMap((r) => r.value);
+  ).flat();
 
   await ct.storage.joinAccountData.write.deleteMultiple(accountDataObjectsId);
 
   await ct.storage.joinRoomSummary.write.deleteMultiple(rooms);
 
   const roomStateObjectsId = (
-    await Promise.allSettled(
+    await Promise.all(
       rooms.map((roomId) => ct.storage.joinRoomState.read.queryIndexKeys('roomId', roomId))
     )
-  )
-    .filter((r) => r.status === 'fulfilled')
-    .flatMap((r) => r.value);
+  ).flat();
 
   await ct.storage.joinRoomState.write.deleteMultiple(roomStateObjectsId);
 
   const roomMemberObjectsId = (
-    await Promise.allSettled(
+    await Promise.all(
       rooms.map((roomId) => ct.storage.joinRoomMember.read.queryIndexKeys('roomId', roomId))
     )
-  )
-    .filter((r) => r.status === 'fulfilled')
-    .flatMap((r) => r.value);
+  ).flat();
 
   await ct.storage.joinRoomMember.write.deleteMultiple(roomMemberObjectsId);
 
   await ct.storage.joinRoomLatestEvent.write.deleteMultiple(rooms);
 
   const readReceiptObjectsId = (
-    await Promise.allSettled(
+    await Promise.all(
       rooms.map((roomId) => ct.storage.readReceipt.read.queryIndexKeys('roomId', roomId))
     )
-  )
-    .filter((r) => r.status === 'fulfilled')
-    .flatMap((r) => r.value);
+  ).flat();
 
   await ct.storage.readReceipt.write.deleteMultiple(readReceiptObjectsId);
 
   await ct.storage.unreadNotifications.write.deleteMultiple(rooms);
 
   const unreadThreadNotificationsObjectIds = (
-    await Promise.allSettled(
+    await Promise.all(
       rooms.map((roomId) =>
         ct.storage.unreadThreadNotifications.read.queryIndexKeys('roomId', roomId)
       )
     )
-  )
-    .filter((r) => r.status === 'fulfilled')
-    .flatMap((r) => r.value);
+  ).flat();
 
   await ct.storage.unreadThreadNotifications.write.deleteMultiple(
     unreadThreadNotificationsObjectIds
@@ -752,4 +778,43 @@ export const getStaleLeaveRooms = (
   });
 
   return notLeavedRooms;
+};
+
+// Optimistic cleanup started outside sync (e.g. leaving a room) has no batch
+// retry owner, so it retries itself until the remaining writes succeed.
+// validate gates each attempt: returning false stops the cleanup for good.
+export const cleanupWithRetry = (
+  cleanup: () => Promise<void>,
+  validate?: () => Promise<boolean>
+): void => {
+  const attempt = async (attempts: number): Promise<void> => {
+    try {
+      if (validate && !(await validate())) return;
+      await cleanup();
+    } catch (error) {
+      console.error('Failed to clean up rooms properly! Retrying...');
+      console.error(error);
+      const delay = Math.min(1000 * 2 ** attempts, 30000);
+      setTimeout(() => {
+        attempt(attempts + 1);
+      }, delay);
+    }
+  };
+  attempt(0);
+};
+
+export const deleteJoinRoomsWithRetry = (ct: ClientContext, roomId: string): void => {
+  const generation = membershipWriteGeneration('join', roomId);
+  cleanupWithRetry(
+    () => deleteJoinRooms(ct, [roomId]),
+    async () => membershipWriteGeneration('join', roomId) === generation
+  );
+};
+
+export const deleteInviteRoomsWithRetry = (ct: ClientContext, roomId: string): void => {
+  const generation = membershipWriteGeneration('invite', roomId);
+  cleanupWithRetry(
+    () => deleteInviteRooms(ct, [roomId]),
+    async () => membershipWriteGeneration('invite', roomId) === generation
+  );
 };
