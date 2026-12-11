@@ -162,11 +162,6 @@ export const writeJoinRoomState = async (
     });
   });
 
-  bumpMembershipWriteGeneration(
-    'join',
-    roomStateObjects.map((obj) => obj.roomId)
-  );
-
   await ct.storage.joinRoomState.write.putMultiple(roomStateObjects);
 };
 
@@ -248,6 +243,11 @@ export const writeJoinRoomMember = async (
       return obj;
     });
   });
+
+  bumpMembershipWriteGeneration(
+    'join',
+    roomMemberObjects.filter((obj) => obj.userId === ct.session.userId).map((obj) => obj.roomId)
+  );
 
   await ct.storage.joinRoomMember.write.putMultiple(roomMemberObjects);
 };

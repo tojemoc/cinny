@@ -45,9 +45,9 @@ export function LeaveSpacePrompt({ roomId, onDone, onCancel }: LeaveSpacePromptP
   const [leaveState, leaveRoom] = useAsyncCallback<void, Error, []>(
     useCallback(async () => {
       const response = await ct.requestAuthJSON(postLeave({ pathParams: { roomId } }));
-      deleteJoinRoomsWithRetry(ct, roomId);
       const [err] = await parseMatrixResp(response);
       if (err) throw new Error(err.data.error ?? err.data.errcode);
+      deleteJoinRoomsWithRetry(ct, roomId);
     }, [ct, roomId])
   );
 
